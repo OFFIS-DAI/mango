@@ -103,4 +103,7 @@ class ExternalClock(Clock):
         return f
 
     def get_next_activity(self) -> float:
+        # a cancelled sleep is no activity: drop it instead of stepping to its time
+        while self._futures and self._futures[0][1].done():
+            self._futures.pop(0)
         return None if len(self._futures) == 0 else self._futures[0][0]
