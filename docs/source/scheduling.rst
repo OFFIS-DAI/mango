@@ -232,7 +232,11 @@ the task is waiting for a timestamp that never arrives:
 .. note::
     When using :class:`~mango.SimulationWorld` the clock is managed
     automatically by :func:`~mango.step_simulation`.  You do not need to
-    call ``set_time`` yourself.  See :doc:`simulation` for details.
+    call ``set_time`` yourself.  See :doc:`simulation` for details.  A task
+    that waits for something a later step delivers (e.g.
+    ``await self.scheduler.sleep(...)`` or a reply) must wrap the wait in
+    :func:`~mango.util.scheduling.sleeping_wait`, see
+    :ref:`simulation-waiting`.
 
 
 .. _scheduling-distributed-clock:
