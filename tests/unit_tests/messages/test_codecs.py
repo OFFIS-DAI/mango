@@ -10,7 +10,12 @@ from mango.messages.codecs import (
     SerializationError,
     json_serializable,
 )
-from mango.messages.message import ACLMessage, MangoMessage, Performatives
+from mango.messages.message import (
+    ACLMessage,
+    AgentAddress,
+    MangoMessage,
+    Performatives,
+)
 
 from .msg_pb2 import MyMsg
 
@@ -187,6 +192,18 @@ def test_codec_mango_message(codec):
     msg_new = my_codec.decode(my_codec.encode(msg))
 
     assert vars(msg_new) == vars(msg)
+
+
+def test_json_agent_address_roundtrip():
+    # JSON has no tuple: a (host, port) protocol_addr must come back as a tuple,
+    # so the address stays equal to the original and hashable
+    addr = AgentAddress(("127.0.0.1", 5555), "agent0")
+
+    my_codec = JSON()
+    addr_new = my_codec.decode(my_codec.encode(addr))
+
+    assert addr_new == addr
+    assert hash(addr_new) == hash(addr)
 
 
 def test_json_data_class():
