@@ -7,7 +7,7 @@ Implements the mango container contract for a clock-driven simulation:
 communication simulation; the world delivers them while stepping.
 """
 
-import bisect
+import heapq
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,9 +17,25 @@ from ..agent.core import Agent, AgentAddress
 from ..container.core import Container
 from ..messages.codecs import JSON
 from ..util.clock import ExternalClock
-from .communication import CommunicationSimulation, MessagePackage
+from .communication import (
+    CommunicationSimulation,
+    DelayProviderCommunicationSimulation,
+    MessagePackage,
+    SimpleCommunicationSimulation,
+)
 
 logger = logging.getLogger(__name__)
+
+# Built-in simulations whose calculate_communication only applies _simulate
+# per message; while one is used unchanged, the container calls _simulate
+# directly and skips the package and the aggregate result.
+_PER_MESSAGE_SIMULATIONS = (
+    SimpleCommunicationSimulation,
+    DelayProviderCommunicationSimulation,
+)
+_PER_MESSAGE_CALCULATIONS = tuple(
+    cls.calculate_communication for cls in _PER_MESSAGE_SIMULATIONS
+)
 
 SIMULATION_ADDR = "simulation"
 
@@ -66,9 +82,10 @@ class SimulationContainer(Container):
         self._on_agent_registered = on_agent_registered
         self.running = True
 
-        # Pending message queue: sorted list of (delivery_time, seq, sent_time, content, meta)
-        # seq is a monotonically increasing tie-breaker so bisect.insort never
-        # needs to compare content or meta (which may not be orderable).
+        # Pending message queue: heap of (delivery_time, seq, sent_time, content, meta).
+        # seq is a monotonically increasing tie-breaker so the heap never needs
+        # to compare content or meta (which may not be orderable), and equal
+        # delivery times keep send order.
         self._pending_messages: list[tuple[float, int, float, Any, dict]] = []
         self._msg_seq: int = 0
 
@@ -112,16 +129,23 @@ class SimulationContainer(Container):
         meta.update(kwargs)
 
         sent_time = self.clock.time
-        package = MessagePackage(
-            sender_id=sender_id,
-            receiver_id=receiver_addr.aid,
-            sent_time=sent_time,
-            content=(content, meta),
-        )
-        result = self.communication_sim.calculate_communication(
-            current_time=sent_time,
-            messages=[package],
-        ).package_results[0]
+        sim = self.communication_sim
+        if (
+            isinstance(sim, _PER_MESSAGE_SIMULATIONS)
+            and type(sim).calculate_communication in _PER_MESSAGE_CALCULATIONS
+        ):
+            result = sim._simulate(sender_id, receiver_addr.aid)
+        else:
+            package = MessagePackage(
+                sender_id=sender_id,
+                receiver_id=receiver_addr.aid,
+                sent_time=sent_time,
+                content=(content, meta),
+            )
+            result = sim.calculate_communication(
+                current_time=sent_time,
+                messages=[package],
+            ).package_results[0]
 
         if not result.reached:
             logger.debug(
@@ -134,7 +158,7 @@ class SimulationContainer(Container):
         delivery_time = sent_time + result.delay_s
         seq = self._msg_seq
         self._msg_seq += 1
-        bisect.insort(
+        heapq.heappush(
             self._pending_messages,
             (delivery_time, seq, sent_time, content, meta),
         )
@@ -146,36 +170,31 @@ class SimulationContainer(Container):
         Returns the number of messages delivered.
         """
         delivered = 0
-        remaining: list[tuple[float, int, float, Any, dict]] = []
-
-        for delivery_time, seq, sent_time, content, meta in self._pending_messages:
-            if delivery_time <= up_to_time:
-                receiver_id = meta.get("receiver_id")
-                agent = self._agents.get(receiver_id)
-                if agent is not None:
-                    await agent.inbox.put((0, content, meta))
-                    if self.record_messages:
-                        self.recorded_messages.append(
-                            MessageTransaction(
-                                sender_id=meta.get("sender_id"),
-                                receiver_id=receiver_id,
-                                sent_time=sent_time,
-                                arriving_time=delivery_time,
-                                content=content
-                                if self.record_message_content
-                                else None,
-                            )
+        pending = self._pending_messages
+        agents = self._agents
+        record = self.record_messages
+        while pending and pending[0][0] <= up_to_time:
+            delivery_time, _, sent_time, content, meta = heapq.heappop(pending)
+            receiver_id = meta.get("receiver_id")
+            agent = agents.get(receiver_id)
+            if agent is not None:
+                # agent inboxes are unbounded, so put() would never wait
+                agent.inbox.put_nowait((0, content, meta))
+                if record:
+                    self.recorded_messages.append(
+                        MessageTransaction(
+                            sender_id=meta.get("sender_id"),
+                            receiver_id=receiver_id,
+                            sent_time=sent_time,
+                            arriving_time=delivery_time,
+                            content=content if self.record_message_content else None,
                         )
-                    self.messages_delivered_count += 1
-                    delivered += 1
-                else:
-                    logger.warning(
-                        "Unknown receiver '%s'; dropping message", receiver_id
                     )
+                delivered += 1
             else:
-                remaining.append((delivery_time, seq, sent_time, content, meta))
+                logger.warning("Unknown receiver '%s'; dropping message", receiver_id)
 
-        self._pending_messages = remaining
+        self.messages_delivered_count += delivered
         return delivered
 
     def _determine_next_step_size(self) -> float | None:

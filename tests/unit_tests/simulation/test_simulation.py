@@ -1491,3 +1491,51 @@ async def test_simulation_container_shutdown_survives_failing_agent(caplog):
     assert world.running is False
     assert "Error shutting down agent" in caplog.text
     assert good._stopped.done()
+
+
+@pytest.mark.asyncio
+async def test_settle_waits_for_scheduled_task_blocked_on_wall_clock():
+    """Settling waits for a tracked task blocked outside the event loop's
+    ready queue (here a wall-clock sleep). Otherwise its message would not be
+    pending yet, and the discrete step would find nothing to do."""
+
+    class Sleeper(SimpleAgent):
+        peer = None
+
+        def on_ready(self):
+            self.schedule_instant_task(self.work())
+
+        async def work(self):
+            await asyncio.sleep(0.01)
+            await self.send_message("late", receiver_addr=self.peer)
+
+    world = create_world()
+    sleeper = world.register(Sleeper())
+    receiver = world.register(SimpleAgent())
+    sleeper.peer = receiver.addr
+    async with world:
+        result = await world.step()
+
+    assert result is not None and result.messages_delivered == 1
+    assert [content for content, _ in receiver.messages] == ["late"]
+
+
+@pytest.mark.asyncio
+async def test_settle_does_not_hang_on_untracked_busy_task():
+    """An untracked task that yields forever keeps the loop's ready queue
+    non-empty; the world must still finish its step."""
+
+    async def spin():
+        while True:
+            await asyncio.sleep(0)
+
+    world = create_world()
+    world.register(SimpleAgent())
+    async with world:
+        spinner = asyncio.create_task(spin())
+        try:
+            result = await asyncio.wait_for(world.step(step_size_s=1.0), timeout=10)
+        finally:
+            spinner.cancel()
+
+    assert result.time_elapsed_s == 1.0

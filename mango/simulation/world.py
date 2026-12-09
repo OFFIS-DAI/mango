@@ -39,6 +39,7 @@ are thin aliases for :meth:`SimulationWorld.step` and
 
 import asyncio
 import logging
+import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -100,6 +101,42 @@ class SimulationResult:
     messages_delivered: int
 
 
+_MAX_DRAIN_TURNS = 1000
+
+
+@types.coroutine
+def _yield_once():
+    """One event-loop turn: ``asyncio.sleep(0)`` without its call overhead."""
+    yield
+
+
+def _first_blocker(container, except_sources=("no_wait",)):
+    """Return an awaitable for the first unsettled agent work, or ``None``.
+
+    Unsettled means the same as in :func:`tasks_complete_or_sleeping`: a
+    container or agent inbox with unprocessed messages, or a tracked task
+    that is neither sleeping nor done.
+    """
+    if container.inbox is not None and container.inbox._unfinished_tasks:
+        return container.inbox.join()
+    for agent in container._agents.values():
+        if agent.inbox._unfinished_tasks:
+            return agent.inbox.join()
+        scheduler = agent.scheduler
+        for tasks in (scheduler._scheduled_tasks, scheduler._scheduled_process_tasks):
+            for scheduled_task, _, _, src in tasks:
+                if (
+                    not scheduled_task._is_sleeping.done()
+                    and not scheduled_task._is_done.done()
+                    and src not in except_sources
+                ):
+                    return asyncio.wait(
+                        [scheduled_task._is_sleeping, scheduled_task._is_done],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+    return None
+
+
 class _AgentDispatchObserver(WorldObserver):
     """Forwards global events to every agent in the world."""
 
@@ -109,6 +146,10 @@ class _AgentDispatchObserver(WorldObserver):
     def dispatch_global_event(self, clock, event: Any) -> None:
         event_id = tracing._event_emitted(event)
         for agent in self._world.agents.values():
+            if not tracing.is_tracing():
+                # _trigger is a no-op then, but entering it costs more than the handlers
+                _deliver_global_event(agent, event)
+                continue
             with tracing._trigger(
                 "global_event",
                 "event",
@@ -117,18 +158,22 @@ class _AgentDispatchObserver(WorldObserver):
                 cause=event_id,
                 content=event,
             ):
-                for _cond, _handler in agent._behavior_global_event_handlers:
-                    if _cond(event):
-                        tracing._handler_called("event", _handler)
-                        _handler(agent, event)
-                agent.on_global_event(event)
-                if hasattr(agent, "roles"):
-                    for role in agent.roles:
-                        for _cond, _handler in role._behavior_global_event_handlers:
-                            if _cond(event):
-                                tracing._handler_called("event", _handler)
-                                _handler(role, event)
-                        role.on_global_event(event)
+                _deliver_global_event(agent, event)
+
+
+def _deliver_global_event(agent, event: Any) -> None:
+    for _cond, _handler in agent._behavior_global_event_handlers:
+        if _cond(event):
+            tracing._handler_called("event", _handler)
+            _handler(agent, event)
+    agent.on_global_event(event)
+    if hasattr(agent, "roles"):
+        for role in agent.roles:
+            for _cond, _handler in role._behavior_global_event_handlers:
+                if _cond(event):
+                    tracing._handler_called("event", _handler)
+                    _handler(role, event)
+            role.on_global_event(event)
 
 
 class SimulationWorld:
@@ -357,7 +402,33 @@ class SimulationWorld:
             self._do_recordings()
 
     async def _wait_for_agents(self) -> None:
-        await tasks_complete_or_sleeping(self._container)
+        """Let every agent run until nothing can progress without a clock step
+        or a message delivery.
+
+        Equivalent to :func:`tasks_complete_or_sleeping`, which polls each
+        task with two event-loop turns per pass (O(tasks) turns per settle
+        even when idle). Here the world yields only while the loop has
+        runnable callbacks, then waits on whatever tracked work is blocked
+        outside the loop (real-time timers, executors). Agent callbacks run
+        in the same FIFO order either way; the world acts only after settling.
+        """
+        ready = getattr(asyncio.get_running_loop(), "_ready", None)
+        if ready is None:
+            # loops without asyncio's ready queue (e.g. uvloop) use the polling settle
+            await tasks_complete_or_sleeping(self._container)
+            return
+        container = self._container
+        while True:
+            # shortcut: an untracked task that never stops yielding gets
+            # _MAX_DRAIN_TURNS turns per round instead of hanging the world.
+            for _ in range(_MAX_DRAIN_TURNS):
+                if not ready:
+                    break
+                await _yield_once()
+            blocker = _first_blocker(container)
+            if blocker is None:
+                return
+            await blocker
 
     async def step(
         self,

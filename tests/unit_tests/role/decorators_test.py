@@ -310,6 +310,27 @@ class TestCollectDispatch:
         assert len(meta["handler"].message_subs) == 1
         assert meta["handler"].message_subs[0]["message_type"] is int
 
+    def test_skipped_base_modules_declare_no_handlers(self):
+        # collect_dispatch skips these modules' classes; a decorated method
+        # added to one of them would silently never be wired.
+        import abc
+        import inspect
+
+        import mango.agent.core
+        import mango.agent.role
+        from mango.agent.decorators import _MANGO_DISPATCH_META, _UNDECORATED_MODULES
+
+        modules = [mango.agent.core, mango.agent.role, abc]
+        assert {m.__name__ for m in modules} | {"builtins"} == _UNDECORATED_MODULES
+        for module in modules:
+            for _, klass in inspect.getmembers(module, inspect.isclass):
+                if klass.__module__ != module.__name__:
+                    continue
+                for name, attr in vars(klass).items():
+                    assert getattr(attr, _MANGO_DISPATCH_META, None) is None, (
+                        f"{klass.__qualname__}.{name}"
+                    )
+
 
 class TestRoleIntegration:
     """Via a real :class:`Role`: verifies what ``_bind`` wires and what

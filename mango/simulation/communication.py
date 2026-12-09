@@ -98,14 +98,21 @@ class SimpleCommunicationSimulation(CommunicationSimulation):
         current_time: float,
         messages: list[MessagePackage],
     ) -> CommunicationSimulationResult:
-        results: list[PackageResult] = []
-        for msg in messages:
-            key = (msg.sender_id, msg.receiver_id)
-            delay_s = self.delay_s_directed_edge_dict.get(key, self.default_delay_s)
-            reached = self._rng.random() >= self.loss_percent
-            results.append(PackageResult(reached=reached, delay_s=delay_s))
+        return CommunicationSimulationResult(
+            package_results=[
+                self._simulate(msg.sender_id, msg.receiver_id) for msg in messages
+            ]
+        )
 
-        return CommunicationSimulationResult(package_results=results)
+    def _simulate(self, sender_id: str | None, receiver_id: str) -> PackageResult:
+        """Result for one message; the simulation container calls this
+        directly unless ``calculate_communication`` is overridden."""
+        delay_s = self.delay_s_directed_edge_dict.get(
+            (sender_id, receiver_id), self.default_delay_s
+        )
+        return PackageResult(
+            reached=self._rng.random() >= self.loss_percent, delay_s=delay_s
+        )
 
 
 class DelayProviderCommunicationSimulation(CommunicationSimulation):
@@ -139,17 +146,19 @@ class DelayProviderCommunicationSimulation(CommunicationSimulation):
         current_time: float,
         messages: list[MessagePackage],
     ) -> CommunicationSimulationResult:
-        results: list[PackageResult] = []
-        for msg in messages:
-            key = (msg.sender_id, msg.receiver_id)
-            if key in self.delay_s_directed_edge_dict:
-                delay_s = self.delay_s_directed_edge_dict[key]()
-            else:
-                delay_s = self.default_delay_s_provider()
-            delay_s = max(0.0, delay_s)
-            results.append(PackageResult(reached=True, delay_s=delay_s))
+        return CommunicationSimulationResult(
+            package_results=[
+                self._simulate(msg.sender_id, msg.receiver_id) for msg in messages
+            ]
+        )
 
-        return CommunicationSimulationResult(package_results=results)
+    def _simulate(self, sender_id: str | None, receiver_id: str) -> PackageResult:
+        """Result for one message; see
+        :meth:`SimpleCommunicationSimulation._simulate`."""
+        key = (sender_id, receiver_id)
+        edges = self.delay_s_directed_edge_dict
+        provider = edges[key] if key in edges else self.default_delay_s_provider
+        return PackageResult(reached=True, delay_s=max(0.0, provider()))
 
 
 def create_distribution_based_com_sim(

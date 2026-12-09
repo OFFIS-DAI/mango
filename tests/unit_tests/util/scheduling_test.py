@@ -660,3 +660,29 @@ async def test_non_suspendable_scheduler_still_runs_and_stops_tasks():
     await asyncio.sleep(0)
     assert stopped == [42]
     assert scheduler._scheduled_tasks == []
+
+
+@pytest.mark.asyncio
+async def test_failing_on_stop_hook_does_not_skip_task_cleanup():
+    """The done callbacks run as one; a failing one is reported to the loop
+    and the rest (here the task's removal) still run."""
+    scheduler = Scheduler()
+    loop = asyncio.get_running_loop()
+    errors = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: errors.append(ctx["exception"]))
+
+    def failing_hook(fut):
+        raise RuntimeError("hook")
+
+    async def noop():
+        pass
+
+    try:
+        await scheduler.schedule_instant_task(noop(), on_stop=failing_hook)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert scheduler._scheduled_tasks == []
+    assert [str(e) for e in errors] == ["hook"]

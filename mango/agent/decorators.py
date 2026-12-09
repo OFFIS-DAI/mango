@@ -203,6 +203,14 @@ def periodic(
     return decorator
 
 
+#: Modules of the agent and role base classes (and ``object``/``ABC``), which
+#: declare no dispatch-decorated methods. Their ~100 attributes are most of the
+#: MRO walk, which runs several times per agent and role.
+_UNDECORATED_MODULES = frozenset(
+    {"builtins", "abc", "mango.agent.core", "mango.agent.role"}
+)
+
+
 def collect_dispatch(cls: type) -> dict[str, _Dispatch]:
     """Walk ``cls`` (and bases) and collect every dispatch-decorated method.
 
@@ -216,6 +224,8 @@ def collect_dispatch(cls: type) -> dict[str, _Dispatch]:
     """
     out: dict[str, _Dispatch] = {}
     for klass in reversed(cls.__mro__):
+        if klass.__module__ in _UNDECORATED_MODULES:
+            continue
         for name, attr in klass.__dict__.items():
             meta = getattr(attr, _MANGO_DISPATCH_META, None)
             if isinstance(meta, _Dispatch):
