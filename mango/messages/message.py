@@ -28,7 +28,11 @@ class AgentAddress:
 
     @classmethod
     def __fromdict__(cls, attrs):
-        return cls(**attrs)
+        protocol_addr = attrs["protocol_addr"]
+        if isinstance(protocol_addr, list):
+            # JSON turns a (host, port) tuple into a list, which is unhashable
+            protocol_addr = tuple(protocol_addr)
+        return cls(protocol_addr, attrs["aid"])
 
     @classmethod
     def __serializer__(cls):

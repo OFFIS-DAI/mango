@@ -115,6 +115,60 @@ that keeps stepping until a time limit is reached:
 The loop stops automatically when there are no more events within the allowed
 time window.
 
+.. _simulation-waiting:
+
+Waiting inside a task
+=====================
+
+Every step (fixed-step or discrete-event) ends once each scheduled task has
+finished or is *sleeping*. A task that waits for something only a later step
+can deliver (a clock sleep such as ``self.scheduler.sleep``, a reply message,
+a future set by a handler) has to say so with
+:func:`~mango.util.scheduling.sleeping_wait`. Without it the step waits for the
+task to finish, which never happens: the simulation hangs without an error.
+The same applies in the external-coupling container and with the distributed
+clock, which use the same check.
+
+.. testcode::
+
+    import asyncio
+    from mango import Agent, create_world, discrete_step_until
+    from mango.util.scheduling import sleeping_wait
+
+    class Waiter(Agent):
+        def __init__(self):
+            super().__init__()
+            self.woke_at = None
+
+        def on_ready(self):
+            self.schedule_instant_task(self.wait())
+
+        async def wait(self):
+            with sleeping_wait():  # resolved by a later step, not within this one
+                await self.scheduler.sleep(2.0)
+            self.woke_at = self.current_timestamp
+
+    async def run():
+        world = create_world(start_time=0.0)
+        agent = world.register(Waiter())
+        async with world:
+            await discrete_step_until(world, max_advance_time_s=10.0)
+        print(f"woke up at {agent.woke_at:.0f}s")
+
+    asyncio.run(run())
+
+.. testoutput::
+
+    woke up at 2s
+
+The scheduled task types mark their own waiting as sleeping (until their
+timestamp, between periodic or recurrent runs, for a condition or an awaited
+coroutine), and so do ``gather`` and conversations. Waits inside your own
+coroutine are not covered, even when it runs as such a task: wrap them
+yourself. Wrap only waits that an event of the simulation resolves; a wait on
+wall-clock time, an executor or I/O must finish within the step and must not
+be wrapped.
+
 
 .. _simulation-express:
 
@@ -602,6 +656,15 @@ Every delivered message is logged in ``world.recorded_messages``:
 
     True
     agent0 -> agent1
+
+By default a transaction does not keep the message itself (``tx.content`` is
+``None``), because the content makes up most of the log's memory. Pass
+``create_world(record_message_content=True)`` to store it as well.
+
+The log is never pruned, so its memory still grows with the number of messages
+exchanged. For long or message-heavy runs, switch it off entirely with
+``create_world(record_messages=False)``; ``world.recorded_messages`` then stays
+empty while ``world.messages_delivered_count`` is still maintained.
 
 
 .. _simulation-agent-description:
