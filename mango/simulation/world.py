@@ -120,9 +120,13 @@ def _first_blocker(container, except_sources=("no_wait",)):
     if container.inbox is not None and container.inbox._unfinished_tasks:
         return container.inbox.join()
     for agent in container._agents.values():
-        if agent.inbox._unfinished_tasks:
-            return agent.inbox.join()
+        inbox = agent.inbox
+        if inbox._unfinished_tasks:
+            return inbox.join()
         scheduler = agent.scheduler
+        # runs for every agent twice per step: most have no tracked task
+        if not (scheduler._scheduled_tasks or scheduler._scheduled_process_tasks):
+            continue
         for tasks in (scheduler._scheduled_tasks, scheduler._scheduled_process_tasks):
             for scheduled_task, _, _, src in tasks:
                 if (
@@ -146,7 +150,7 @@ class _AgentDispatchObserver(WorldObserver):
     def dispatch_global_event(self, clock, event: Any) -> None:
         event_id = tracing._event_emitted(event)
         for agent in self._world.agents.values():
-            if not tracing.is_tracing():
+            if tracing._categories is None:
                 # _trigger is a no-op then, but entering it costs more than the handlers
                 _deliver_global_event(agent, event)
                 continue
@@ -164,14 +168,16 @@ class _AgentDispatchObserver(WorldObserver):
 def _deliver_global_event(agent, event: Any) -> None:
     for _cond, _handler in agent._behavior_global_event_handlers:
         if _cond(event):
-            tracing._handler_called("event", _handler)
+            if tracing._categories is not None:
+                tracing._handler_called("event", _handler)
             _handler(agent, event)
     agent.on_global_event(event)
     if hasattr(agent, "roles"):
         for role in agent.roles:
             for _cond, _handler in role._behavior_global_event_handlers:
                 if _cond(event):
-                    tracing._handler_called("event", _handler)
+                    if tracing._categories is not None:
+                        tracing._handler_called("event", _handler)
                     _handler(role, event)
             role.on_global_event(event)
 
@@ -205,6 +211,7 @@ class SimulationWorld:
             on_agent_registered=self._install_in_environment,
             record_messages=record_messages,
             record_message_content=record_message_content,
+            on_agent_deregistered=self._uninstall_from_environment,
         )
 
         # Recording infrastructure
@@ -309,6 +316,12 @@ class SimulationWorld:
         )
 
     def deregister(self, aid: str) -> None:
+        """Remove the agent *aid* from the world and from the environment.
+
+        :meth:`~mango.Agent.shutdown` deregisters an agent as well; call this
+        directly to take an agent out of the world (and its space) at once,
+        e.g. from ``on_step``.
+        """
         self._container.deregister(aid)
 
     def is_aid_available(self, aid: str) -> bool:
@@ -347,6 +360,11 @@ class SimulationWorld:
         install = getattr(self.environment, "install", None)
         if callable(install):
             install(agent, agent_id=aid, **install_kwargs)
+
+    def _uninstall_from_environment(self, agent: Agent, aid: str) -> None:
+        uninstall = getattr(self.environment, "uninstall", None)
+        if callable(uninstall):
+            uninstall(agent, agent_id=aid)
 
     # ------------------------------------------------------------------
     # Recording

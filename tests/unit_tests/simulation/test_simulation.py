@@ -1,4 +1,7 @@
 import asyncio
+import gc
+import random
+import weakref
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,6 +17,7 @@ from mango import (
     DefaultEnvironment,
     DelayProviderCommunicationSimulation,
     ForwardingRule,
+    GridSpace,
     NoSpace,
     Position2D,
     SimpleCommunicationSimulation,
@@ -1539,3 +1543,86 @@ async def test_settle_does_not_hang_on_untracked_busy_task():
             spinner.cancel()
 
     assert result.time_elapsed_s == 1.0
+
+
+# ------------------------------------------------------ agents leaving the world
+
+
+@pytest.mark.asyncio
+async def test_deregistered_agent_leaves_environment_and_space():
+    space = GridSpace(5, 5, rng=random.Random(1))
+    world = create_world(environment=DefaultEnvironment(space=space))
+    stay = world.register(SimpleAgent(), position=(1, 2))
+    leave = world.register(SimpleAgent())
+    async with world:
+        world.deregister(leave.aid)
+        world.environment.emit_agent_event("ping", leave.aid)
+        assert not space.has_position(leave)
+        assert leave.agent_events == []
+        assert space.location(stay) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_shut_down_agent_is_not_kept_alive_by_the_world():
+    """The environment used to keep every agent it ever installed."""
+    world = create_world(environment=DefaultEnvironment(space=Area2D()))
+    world.register(SimpleAgent())
+    async with world:
+        agent = world.register(SimpleAgent(), position=Position2D(1.0, 1.0))
+        await agent.shutdown()
+        ref = weakref.ref(agent)
+        del agent
+        gc.collect()
+        assert ref() is None
+
+
+# ---------------------------------------------------------- lazy agent parts
+
+
+@pytest.mark.asyncio
+async def test_inbox_task_starts_with_the_first_message():
+    world = create_world()
+    sender = world.register(SimpleAgent())
+    receiver = world.register(SimpleAgent())
+    async with world:
+        assert receiver._check_inbox_task is None
+        await sender.send_message("hi", receiver.addr)
+        await world.step(1.0)
+        assert receiver._check_inbox_task is not None
+    assert [content for content, _ in receiver.messages] == ["hi"]
+
+
+@pytest.mark.asyncio
+async def test_message_put_before_start_is_handled_on_start():
+    world = create_world()
+    agent = SimpleAgent()
+    agent.inbox.put_nowait((0, "early", {}))
+    world.register(agent)
+    async with world:
+        await world.step(1.0)
+    assert [content for content, _ in agent.messages] == ["early"]
+
+
+@pytest.mark.asyncio
+async def test_message_after_shutdown_does_not_start_the_inbox():
+    world = create_world()
+    world.register(SimpleAgent())
+    agent = world.register(SimpleAgent())
+    async with world:
+        await agent.shutdown()
+        agent.inbox.put_nowait((0, "late", {}))
+        await world.step(1.0)
+    assert agent._check_inbox_task is None
+    assert agent.messages == []
+
+
+@pytest.mark.asyncio
+async def test_description_created_on_demand_keeps_aid_name_and_unique_uid():
+    world = create_world()
+    early = SimpleAgent()
+    early.update_description(color="red")  # description exists before registration
+    world.register(early)
+    late = world.register(SimpleAgent())
+    assert (early.name, early.color) == (early.aid, "red")
+    assert late.name == late.aid
+    assert early.uid != late.uid

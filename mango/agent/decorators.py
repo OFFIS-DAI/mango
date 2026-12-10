@@ -60,6 +60,7 @@ Example::
 from __future__ import annotations
 
 import inspect
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -203,11 +204,10 @@ def periodic(
     return decorator
 
 
-#: Modules of the agent and role base classes (and ``object``/``ABC``), which
-#: declare no dispatch-decorated methods. Their ~100 attributes are most of the
-#: MRO walk, which runs several times per agent and role.
-_UNDECORATED_MODULES = frozenset(
-    {"builtins", "abc", "mango.agent.core", "mango.agent.role"}
+#: collect_dispatch results per class: decorators run when a class body is
+#: executed, so a class's dispatch table is fixed once it exists.
+_DISPATCH_CACHE: weakref.WeakKeyDictionary[type, dict[str, _Dispatch]] = (
+    weakref.WeakKeyDictionary()
 )
 
 
@@ -221,15 +221,19 @@ def collect_dispatch(cls: type) -> dict[str, _Dispatch]:
     class are still collected, so a base role that declares
     ``@periodic`` decorated methods is inherited by subclasses
     transparently.
+
+    The result is computed once per class and shared: do not mutate it.
     """
-    out: dict[str, _Dispatch] = {}
+    out = _DISPATCH_CACHE.get(cls)
+    if out is not None:
+        return out
+    out = {}
     for klass in reversed(cls.__mro__):
-        if klass.__module__ in _UNDECORATED_MODULES:
-            continue
         for name, attr in klass.__dict__.items():
             meta = getattr(attr, _MANGO_DISPATCH_META, None)
             if isinstance(meta, _Dispatch):
                 out[name] = meta
+    _DISPATCH_CACHE[cls] = out
     return out
 
 

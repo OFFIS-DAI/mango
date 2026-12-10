@@ -310,26 +310,20 @@ class TestCollectDispatch:
         assert len(meta["handler"].message_subs) == 1
         assert meta["handler"].message_subs[0]["message_type"] is int
 
-    def test_skipped_base_modules_declare_no_handlers(self):
-        # collect_dispatch skips these modules' classes; a decorated method
-        # added to one of them would silently never be wired.
-        import abc
-        import inspect
-
-        import mango.agent.core
-        import mango.agent.role
-        from mango.agent.decorators import _MANGO_DISPATCH_META, _UNDECORATED_MODULES
-
-        modules = [mango.agent.core, mango.agent.role, abc]
-        assert {m.__name__ for m in modules} | {"builtins"} == _UNDECORATED_MODULES
-        for module in modules:
-            for _, klass in inspect.getmembers(module, inspect.isclass):
-                if klass.__module__ != module.__name__:
-                    continue
-                for name, attr in vars(klass).items():
-                    assert getattr(attr, _MANGO_DISPATCH_META, None) is None, (
-                        f"{klass.__qualname__}.{name}"
-                    )
+    def test_class_from_namespace_without_module_name_keeps_handlers(self):
+        # doctests (sphinx) execute code without __name__, so classes defined
+        # there report __module__ == "builtins"; their handlers must count
+        namespace = {"on_message": on_message}
+        exec(
+            "class Handler:\n"
+            "    @on_message(str)\n"
+            "    def handle(self, content, meta):\n"
+            "        pass\n",
+            namespace,
+        )
+        handler = namespace["Handler"]
+        assert handler.__module__ == "builtins"
+        assert "handle" in collect_dispatch(handler)
 
 
 class TestRoleIntegration:

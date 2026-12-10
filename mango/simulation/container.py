@@ -71,6 +71,7 @@ class SimulationContainer(Container):
         on_agent_registered: Callable[..., None] | None = None,
         record_messages: bool = True,
         record_message_content: bool = False,
+        on_agent_deregistered: Callable[[Agent, str], None] | None = None,
     ):
         super().__init__(
             addr=SIMULATION_ADDR,
@@ -80,6 +81,7 @@ class SimulationContainer(Container):
         )
         self.communication_sim = communication_sim
         self._on_agent_registered = on_agent_registered
+        self._on_agent_deregistered = on_agent_deregistered
         self.running = True
 
         # Pending message queue: heap of (delivery_time, seq, sent_time, content, meta).
@@ -104,7 +106,9 @@ class SimulationContainer(Container):
             self._on_agent_registered(agent, aid, **kwargs)
 
     def deregister(self, aid: str) -> None:
-        self._agents.pop(aid, None)
+        agent = self._agents.pop(aid, None)
+        if agent is not None and self._on_agent_deregistered is not None:
+            self._on_agent_deregistered(agent, aid)
 
     async def send_message(
         self,

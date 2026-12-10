@@ -81,6 +81,8 @@ from .simulation import (
     Behavior,
     DefaultEnvironment,
     Environment,
+    GridSpace,
+    GridSpaceSingle,
     NoSpace,
     Position,
     Position2D,

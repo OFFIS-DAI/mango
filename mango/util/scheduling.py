@@ -91,7 +91,8 @@ async def _await(awaitable):
 
 async def _run_as_current_task(task: "ScheduledTask"):
     _current_scheduled_task.set(task)
-    tracing._task_started(task)
+    if task._trace_id is not None:
+        tracing._task_started(task)
     return await task.run()
 
 
@@ -208,12 +209,14 @@ class ScheduledTask:
         # sleeping_wait() scope.
         if self._is_observable and not self._is_sleeping.done():
             self._is_sleeping.set_result(True)
-            tracing._task_wait(self, waiting=True)
+            if self._trace_id is not None:
+                tracing._task_wait(self, waiting=True)
 
     def notify_running(self):
         if self._is_observable and self._is_sleeping.done():
             self._is_sleeping = asyncio.Future()
-            tracing._task_wait(self, waiting=False)
+            if self._trace_id is not None:
+                tracing._task_wait(self, waiting=False)
 
     def _trace_info(self) -> dict:
         """What the task waits for before running, for the trace."""
@@ -638,7 +641,8 @@ class Scheduler:
         else:
             coro = _run_as_current_task(task)
             l_task = asyncio.create_task(coro)
-        tracing._task_scheduled(task, self.owner, src, process=False)
+        if tracing._categories is not None:
+            tracing._task_scheduled(task, self.owner, src, process=False)
         l_task.add_done_callback(functools.partial(self._on_task_done, task))
         self._scheduled_tasks.append((task, l_task, coro, src))
         return l_task
