@@ -3,6 +3,8 @@
 ===============
 Getting started
 ===============
+In this section you will get to know the necessary steps to create a simple multi-agent system
+using *mango*. For a guided first project, see :doc:`first-simulation-tutorial`.
 
 mango is a Python framework for multi-agent systems, built on asyncio. A mango
 application has two halves. The **agent system** is what you write: agents that

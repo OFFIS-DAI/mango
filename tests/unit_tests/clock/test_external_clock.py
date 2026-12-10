@@ -31,6 +31,18 @@ async def test_sleep():
 
 
 @pytest.mark.asyncio
+async def test_cancelled_sleep_is_no_next_activity():
+    # a cancelled sleep must not advance the clock: nobody waits for it any more
+    clock = ExternalClock(start_time=0)
+    clock.sleep(1).cancel()
+    assert clock.get_next_activity() is None
+
+    clock.sleep(5).cancel()
+    clock.sleep(60)
+    assert clock.get_next_activity() == 60
+
+
+@pytest.mark.asyncio
 async def test_external_clock_simple():
     async def track_time(start_time):
         return time.time() - start_time
