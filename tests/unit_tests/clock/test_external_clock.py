@@ -251,3 +251,17 @@ async def test_periodic_task():
     for earlier, later in zip(asyncio_runs, asyncio_runs[1:]):
         assert later - earlier >= delay - _CLOCK_SLACK
     assert external_runs == [0, 0.1]
+
+
+@pytest.mark.asyncio
+async def test_set_time_resolves_due_sleeps_by_time_then_call_order():
+    clock = ExternalClock()
+    order = []
+    for name, t in [("b", 2), ("a1", 1), ("c", 3), ("a2", 1)]:
+        clock.sleep(t).add_done_callback(lambda _, n=name: order.append(n))
+
+    clock.set_time(2)
+    await asyncio.sleep(0)
+
+    assert order == ["a1", "a2", "b"]
+    assert clock.get_next_activity() == 3

@@ -115,7 +115,9 @@ TRACE_MESSAGE_ID_KEY = "_trace_msg_id"
 
 _CONTENT_REPR_LIMIT = 200
 
-# None while tracing is off; otherwise the enabled categories.
+# None while tracing is off; otherwise the enabled categories.  Per-message
+# and per-task call sites test it before calling a hook: with tracing off the
+# hook calls alone cost a few percent of a simulation.
 _categories: frozenset[str] | None = None
 _include_content = False
 _ids = itertools.count(1)

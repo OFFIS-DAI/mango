@@ -1,13 +1,7 @@
 import asyncio
-import bisect
+import heapq
 import time
 from abc import ABC, abstractmethod
-
-
-def _future_time(entry) -> float:
-    """Sort key for ``ExternalClock._futures``: bisecting the (time, future)
-    tuples directly would compare Futures on ties, which they do not support."""
-    return entry[0]
 
 
 class Clock(ABC):
@@ -56,9 +50,10 @@ class ExternalClock(Clock):
 
     def __init__(self, start_time: float = 0):
         self._time: float = start_time
-        self._futures: list[
-            tuple[float, asyncio.Future]
-        ] = []  # list of all futures to be triggered
+        # heap of (time, seq, future) to be triggered; seq keeps equal times in
+        # insertion order and spares comparing Futures, which do not support it
+        self._futures: list[tuple[float, int, asyncio.Future]] = []
+        self._seq = 0
 
     @property
     def time(self) -> float:
@@ -73,18 +68,11 @@ class ExternalClock(Clock):
         """
         if t < self._time:
             raise ValueError(f"Time must be > {self._time} but is {t}.")
-        # set time
         self._time = t
-        # search for all futures that have to be triggerd
-        threshold = bisect.bisect_right(self._futures, t, key=_future_time)
-        # store
-        current_futures, self._futures = (
-            self._futures[:threshold],
-            self._futures[threshold:],
-        )
-        # Tuple of time, future
-        for _, future in current_futures:
-            # set result of future, if future is not already done
+        futures = self._futures
+        # trigger every future due by t, earliest first
+        while futures and futures[0][0] <= t:
+            future = heapq.heappop(futures)[2]
             if not future.done():
                 future.set_result(True)
 
@@ -97,9 +85,8 @@ class ExternalClock(Clock):
             # trigger directly if time is <= 0
             f.set_result(None)
             return f
-        # insert future in sorted list of futures
-        index = bisect.bisect_right(self._futures, self.time + t, key=_future_time)
-        self._futures.insert(index, (self.time + t, f))
+        self._seq += 1
+        heapq.heappush(self._futures, (self._time + t, self._seq, f))
         return f
 
     def get_next_activity(self) -> float:

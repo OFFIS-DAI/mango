@@ -12,6 +12,7 @@ import logging
 import math
 import uuid
 from abc import ABC
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -307,9 +308,10 @@ class AgentContext:
         """
         See container.send_message(...)
         """
-        tracing._message_sent(
-            content, sender_id, receiver_addr, kwargs, self._container.clock
-        )
+        if tracing._categories is not None:
+            tracing._message_sent(
+                content, sender_id, receiver_addr, kwargs, self._container.clock
+            )
         return await self._container.send_message(
             content, receiver_addr=receiver_addr, sender_id=sender_id, **kwargs
         )
@@ -320,7 +322,9 @@ class AgentDelegates:
         self.context: AgentContext = None
         self.scheduler: Scheduler = None
         self._aid = None
-        self._description: AgentDescription = AgentDescription()
+        # created on first use (see ``description``): its uuid costs more
+        # than the rest of an agent's construction
+        self._description: AgentDescription | None = None
         self._forwarding_rules: list[ForwardingRule] = []
         self._transaction_handlers: dict[str, tuple] = {}
         # Multi-shot reply collectors keyed by tracking_id.  Used by
@@ -376,27 +380,29 @@ class AgentDelegates:
     @property
     def description(self) -> AgentDescription:
         """Return the agent's :class:`AgentDescription`."""
+        if self._description is None:
+            self._description = AgentDescription(name=self._aid or "")
         return self._description
 
     @property
     def name(self) -> str:
         """Human-readable name of this agent."""
-        return self._description.name
+        return self.description.name
 
     @property
     def color(self) -> str:
         """Visual color tag for this agent."""
-        return self._description.color
+        return self.description.color
 
     @property
     def category(self) -> str:
         """Category tag for this agent."""
-        return self._description.category
+        return self.description.category
 
     @property
     def uid(self) -> str:
         """Unique identifier (UUID string) of this agent."""
-        return self._description.uid
+        return self.description.uid
 
     def update_description(
         self,
@@ -410,12 +416,13 @@ class AgentDelegates:
         :param color: new color tag
         :param category: new category tag
         """
+        description = self.description
         if name is not None:
-            self._description.name = name
+            description.name = name
         if color is not None:
-            self._description.color = color
+            description.color = color
         if category is not None:
-            self._description.category = category
+            description.category = category
 
     # ------------------------------------------------------------------
     # Forwarding rules
@@ -1123,6 +1130,21 @@ class AgentDelegates:
         )
 
 
+class _Inbox(asyncio.Queue):
+    """An agent's inbox: runs the agent's ``_on_first_put`` hook on the first
+    message after it is set, so an agent that never receives a message never
+    starts (or cancels) an inbox task."""
+
+    _on_first_put: Callable[[], None] | None = None
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        start = self._on_first_put
+        if start is not None:
+            self._on_first_put = None
+            start()
+
+
 class Agent(ABC, AgentDelegates):
     """Base class for all agents."""
 
@@ -1139,7 +1161,8 @@ class Agent(ABC, AgentDelegates):
 
         super().__init__()
 
-        self.inbox = asyncio.Queue()
+        self.inbox = _Inbox()
+        self._check_inbox_task: asyncio.Task | None = None
         self.context = AgentContext(None)
 
         apply_agent_subscriptions(self)
@@ -1178,17 +1201,27 @@ class Agent(ABC, AgentDelegates):
         self.scheduler = Scheduler(
             suspendable=True, observable=True, clock=container.clock, owner=aid
         )
-        # Populate description aid if not yet set
-        if not self._description.name:
+        # Populate description aid if not yet set (a description created
+        # later takes the aid as its name)
+        if self._description is not None and not self._description.name:
             self._description.name = aid
         self.on_register()
 
     def _do_start(self):
-        self._check_inbox_task = asyncio.create_task(self._check_inbox())
-        self._check_inbox_task.add_done_callback(self._raise_exceptions)
+        # The inbox task starts with the first message; starting it at its
+        # put keeps its place in the event loop's queue the same as waking an
+        # already waiting task.
+        if self.inbox.qsize():
+            self._start_inbox_task()
+        else:
+            self.inbox._on_first_put = self._start_inbox_task
         self._stopped = asyncio.Future()
 
         self.on_start()
+
+    def _start_inbox_task(self):
+        self._check_inbox_task = asyncio.create_task(self._check_inbox())
+        self._check_inbox_task.add_done_callback(self._raise_exceptions)
 
     def _do_ready(self):
         # @periodic tasks start here, not at registration: on_ready is the
@@ -1226,7 +1259,7 @@ class Agent(ABC, AgentDelegates):
                 priority, content, meta = message
                 meta["priority"] = priority
 
-                if not tracing.is_tracing():
+                if tracing._categories is None:
                     self._dispatch_message(content, meta)
                 else:
                     with tracing._trigger(
@@ -1266,7 +1299,8 @@ class Agent(ABC, AgentDelegates):
             if not self._handle_tracked_reply(content, meta):
                 for _cond, _handler, _proc in self._behavior_message_subs:
                     if _cond(content, meta):
-                        tracing._handler_called("message", _handler)
+                        if tracing._categories is not None:
+                            tracing._handler_called("message", _handler)
                         if _proc is not None:
                             _proc.handle(
                                 self,
@@ -1277,7 +1311,8 @@ class Agent(ABC, AgentDelegates):
                         else:
                             _handler(self, content, meta)
                 if self._dispatches_to_handle_message:
-                    tracing._handler_called("message", self.handle_message)
+                    if tracing._categories is not None:
+                        tracing._handler_called("message", self.handle_message)
                     self.handle_message(content=content, meta=meta)
 
     def _check_forwarding_rules(self, content: Any, meta: dict) -> bool:
@@ -1352,13 +1387,15 @@ class Agent(ABC, AgentDelegates):
         if not self._stopped.done():
             self._stopped.set_result(True)
         self.context.deregister(self.aid)
-        try:
-            # Shutdown reactive inbox task
-            self._check_inbox_task.remove_done_callback(self._raise_exceptions)
-            self._check_inbox_task.cancel()
-            await self._check_inbox_task
-        except asyncio.CancelledError:
-            pass
+        self.inbox._on_first_put = None
+        if self._check_inbox_task is not None:
+            try:
+                # Shutdown reactive inbox task
+                self._check_inbox_task.remove_done_callback(self._raise_exceptions)
+                self._check_inbox_task.cancel()
+                await self._check_inbox_task
+            except asyncio.CancelledError:
+                pass
         try:
             await self.scheduler.shutdown()
         except asyncio.CancelledError:
