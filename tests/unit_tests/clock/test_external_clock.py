@@ -41,6 +41,13 @@ async def test_cancelled_sleep_is_no_next_activity():
     clock.sleep(60)
     assert clock.get_next_activity() == 60
 
+    # dropping the cancelled head must keep the heap order intact
+    clock = ExternalClock(start_time=0)
+    clock.sleep(1).cancel()
+    clock.sleep(10)
+    clock.sleep(2)
+    assert clock.get_next_activity() == 2
+
 
 @pytest.mark.asyncio
 async def test_external_clock_simple():
