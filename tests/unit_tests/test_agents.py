@@ -72,7 +72,8 @@ async def test_init_and_shutdown():
 
     async with activate(c) as c:
         assert a.aid is not None
-        assert not a._check_inbox_task.done()
+        # the inbox task starts with the first message
+        assert a._check_inbox_task is None or not a._check_inbox_task.done()
         assert not c._check_inbox_task.done()
         assert a._stopped
     assert not c.running
@@ -106,7 +107,7 @@ async def test_send_ping_pong(num_agents, num_containers):
                 await a.send_ping_to_other(receiver_addr)
 
         for a in agents:
-            if a._check_inbox_task.done():
+            if a._check_inbox_task is not None and a._check_inbox_task.done():
                 if a._check_inbox_task.exception() is not None:
                     raise a._check_inbox_task.exception()
                 else:

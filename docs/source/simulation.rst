@@ -490,9 +490,29 @@ Spatial environment
 ====================
 
 A :class:`~mango.DefaultEnvironment` can give agents a *space* in which they
-have positions and can move relative to each other.  The default space is
-:class:`~mango.NoSpace`, which has no positioning at all; pass an
-:class:`~mango.Area2D` explicitly to get a rectangular 2-D arena.
+have positions and can move relative to each other.  mango ships four spaces:
+
+.. list-table::
+   :widths: 30 70
+   :header-rows: 1
+
+   * - Space
+     - Positions
+   * - :class:`~mango.NoSpace`
+     - none (the default)
+   * - :class:`~mango.Area2D`
+     - continuous :class:`~mango.Position2D` in a rectangle, optionally
+       wrapping around at the borders (``periodic=True``)
+   * - :class:`~mango.GridSpace`
+     - ``(x, y)`` integer cells, any number of agents per cell
+   * - :class:`~mango.GridSpaceSingle`
+     - ``(x, y)`` integer cells, at most one agent per cell
+
+Every space places an agent when it is registered, at the ``position`` passed
+to :meth:`~mango.SimulationWorld.register` if there is one, and forgets it when
+it leaves the world (see :ref:`simulation-leaving`).  The grid spaces draw
+random positions from their ``rng``; pass a seeded :class:`random.Random` for
+reproducible runs.
 
 With an :class:`~mango.Area2D`, during world initialisation every agent without
 a pre-assigned position receives a random location within the arena.  You can
@@ -534,7 +554,7 @@ override this by calling :meth:`~mango.Area2D.move` before the world starts:
 Spatial helper methods
 -----------------------
 
-:class:`~mango.Area2D` provides three spatial helpers, all operating on
+:class:`~mango.Area2D` provides these spatial helpers, all operating on
 registered agents:
 
 .. list-table::
@@ -545,12 +565,28 @@ registered agents:
      - Description
    * - ``space.distance(agent_a, agent_b)``
      - Euclidean distance between two agents' current positions.
+   * - ``space.nearby_agents(agent, radius)``
+     - All other agents in the space within *radius* of *agent*.
+   * - ``space.nearby_with_offsets(agent, radius)``
+     - The same agents as ``(other, dx, dy)`` tuples, where ``(dx, dy)``
+       points from *agent* to *other*: what steering rules such as
+       flocking need.
    * - ``space.agents_within(center, radius, candidates)``
      - Returns all agents from *candidates* within *radius* of *center*
        (excluding *center* itself and unpositioned agents).
    * - ``space.move_toward(agent, target, max_step)``
      - Moves *agent* toward *target* (another agent or a
        :class:`~mango.Position2D`) by at most *max_step* units.
+
+With ``periodic=True`` the area is a torus: :meth:`~mango.Area2D.move` wraps
+positions into the rectangle, and distances, offsets and ``move_toward`` take
+the shortest way, across a border if that is shorter.  The radius queries look
+agents up in a grid of cells of edge length ``spacing`` instead of checking
+every agent; a spacing close to the radius you query with is fastest:
+
+.. code-block:: python
+
+    space = Area2D(width=100.0, height=100.0, periodic=True, spacing=5.0)
 
 The standalone :func:`~mango.distance` function works directly on two
 :class:`~mango.Position2D` objects without needing a space:
@@ -577,13 +613,102 @@ A typical movement loop inside a :class:`~mango.Behavior`:
         """Move each agent toward the nearest neighbour."""
 
         def on_step(self, environment, clock, step_size_s):
-            agents = list(environment._id_to_agent.values())
             space = environment.space
-            for agent in agents:
-                nearby = space.agents_within(agent, radius=5.0, agents=agents)
+            for agent in list(environment._id_to_agent.values()):
+                nearby = space.nearby_agents(agent, radius=5.0)
                 if nearby:
                     nearest = min(nearby, key=lambda n: space.distance(agent, n))
                     space.move_toward(agent, nearest, max_step=step_size_s * 2.0)
+
+
+Grid spaces
+------------
+
+:class:`~mango.GridSpace` and :class:`~mango.GridSpaceSingle` divide the world
+into ``width`` × ``height`` cells.  Neighbourhoods are square: the cells within
+*radius* steps in x and y.  The grid does not wrap around.
+
+.. list-table::
+   :widths: 40 60
+   :header-rows: 1
+
+   * - Method
+     - Description
+   * - ``space.nearby_agents(agent, radius=1)``
+     - The other agents in the neighbourhood (for :class:`~mango.GridSpace`
+       including those sharing the agent's cell).
+   * - ``space.move(agent, (x, y))``
+     - Move to a cell; :class:`~mango.GridSpaceSingle` raises
+       :class:`ValueError` if it is taken.
+   * - ``space.location(agent)``
+     - The agent's ``(x, y)`` cell.
+   * - ``GridSpace.agents_at((x, y))``
+     - The agents in a cell.
+   * - ``GridSpace.random_walk(agent)``
+     - Move to a random one of the up to eight surrounding cells.
+   * - ``GridSpaceSingle.agent_at((x, y))``
+     - The agent in a cell, or ``None``.
+   * - ``GridSpaceSingle.move_to_random_empty(agent)``
+     - Move to a random empty cell.
+
+A Schelling segregation model: residents of two groups move away when fewer
+than three of their neighbours belong to their own group.
+
+.. testcode::
+
+    import asyncio
+    import random
+    from mango import Agent, DefaultEnvironment, GridSpaceSingle, create_world
+
+    class Resident(Agent):
+        def __init__(self, group):
+            super().__init__()
+            self.group = group
+
+        def alike(self, space):
+            return sum(n.group == self.group for n in space.nearby_agents(self))
+
+        def on_step(self, env, clock, step_size_s):
+            if self.alike(env.space) < 3:
+                env.space.move_to_random_empty(self)
+
+    async def run():
+        space = GridSpaceSingle(20, 20, rng=random.Random(42))
+        world = create_world(environment=DefaultEnvironment(space=space))
+        residents = [world.register(Resident(i % 2)) for i in range(300)]
+        unhappy = lambda: sum(r.alike(space) < 3 for r in residents)
+        print(f"unhappy before: {unhappy()}")
+        async with world:
+            for _ in range(20):
+                await world.step(step_size_s=1.0)
+        print(f"unhappy after: {unhappy()}")
+
+    asyncio.run(run())
+
+.. testoutput::
+
+    unhappy before: 129
+    unhappy after: 1
+
+
+.. _simulation-leaving:
+
+Agents leaving the world
+-------------------------
+
+:meth:`~mango.SimulationWorld.deregister` takes an agent out of the world at
+once, including its space, so it can be called from ``on_step``, e.g. when an
+agent dies.  :meth:`~mango.Agent.shutdown` deregisters an agent too and
+cancels its tasks; it is a coroutine, so from synchronous code schedule it as a
+task.  Agents still get ``on_step`` in the step they were removed in, as the
+world steps the agents it had when the step began:
+
+.. code-block:: python
+
+    def kill(world, agent):
+        agent.dead = True                       # checked at the top of on_step
+        world.deregister(agent.aid)             # leaves world, space and environment
+        asyncio.get_running_loop().create_task(agent.shutdown())
 
 
 Environment events

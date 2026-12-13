@@ -70,11 +70,6 @@ class Container(ABC):
                 self, mp_method
             )
 
-    def _all_aids(self):
-        all_aids = list(self._agents.keys()) + self._container_process_manager.aids
-
-        return set(all_aids)
-
     def _check_agent_aid_pattern_match(self, aid):
         return (
             aid.startswith(AGENT_PATTERN_NAME_PRE)
@@ -88,8 +83,12 @@ class Container(ABC):
         :param aid: the aid you want to check
         :return True if the aid is available, False if it is not
         """
-        return aid not in self._all_aids() and not self._check_agent_aid_pattern_match(
-            aid
+        # membership tests, not a set of all aids: that made registering N
+        # agents with suggested aids O(N^2)
+        return (
+            aid not in self._agents
+            and aid not in self._container_process_manager.aids
+            and not self._check_agent_aid_pattern_match(aid)
         )
 
     def _reserve_aid(self, suggested_aid=None):

@@ -310,6 +310,21 @@ class TestCollectDispatch:
         assert len(meta["handler"].message_subs) == 1
         assert meta["handler"].message_subs[0]["message_type"] is int
 
+    def test_class_from_namespace_without_module_name_keeps_handlers(self):
+        # doctests (sphinx) execute code without __name__, so classes defined
+        # there report __module__ == "builtins"; their handlers must count
+        namespace = {"on_message": on_message}
+        exec(
+            "class Handler:\n"
+            "    @on_message(str)\n"
+            "    def handle(self, content, meta):\n"
+            "        pass\n",
+            namespace,
+        )
+        handler = namespace["Handler"]
+        assert handler.__module__ == "builtins"
+        assert "handle" in collect_dispatch(handler)
+
 
 class TestRoleIntegration:
     """Via a real :class:`Role`: verifies what ``_bind`` wires and what

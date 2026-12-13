@@ -12,6 +12,8 @@ from .environment import (
     Behavior,
     DefaultEnvironment,
     Environment,
+    GridSpace,
+    GridSpaceSingle,
     NoSpace,
     Position,
     Position2D,

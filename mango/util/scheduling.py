@@ -4,6 +4,7 @@ Module for commonly used time based scheduled task executed inside one agent.
 
 import asyncio
 import concurrent.futures
+import functools
 import logging
 from abc import abstractmethod
 from asyncio import Future
@@ -84,9 +85,14 @@ def sleeping_wait():
             task.notify_running()
 
 
+async def _await(awaitable):
+    return await awaitable
+
+
 async def _run_as_current_task(task: "ScheduledTask"):
     _current_scheduled_task.set(task)
-    tracing._task_started(task)
+    if task._trace_id is not None:
+        tracing._task_started(task)
     return await task.run()
 
 
@@ -99,11 +105,9 @@ class Suspendable:
         self._coro = coro
 
         self._kill_event = kill_event
-        if ext_contr_event is not None:
-            self._can_run = ext_contr_event
-        else:
-            self._can_run = asyncio.Event()
-            self._can_run.set()
+        # None means runnable: the asyncio.Event is only created by the first
+        # suspend(), as almost no task is ever suspended
+        self._can_run = ext_contr_event
 
     def __await__(self):
         coro_iter = self._coro.__await__()
@@ -111,7 +115,7 @@ class Suspendable:
         send, message = iter_send, None
         while True:
             try:
-                while not self._can_run.is_set():
+                while self._can_run is not None and not self._can_run.is_set():
                     if isinstance(self._can_run, asyncio.Event):
                         # essentially same as 'await self._can_run.wait()',
                         # not allowed here as this is not an async method
@@ -141,6 +145,8 @@ class Suspendable:
         """
         Suspend the wrapped coroutine (have to executed as task externally)
         """
+        if self._can_run is None:
+            self._can_run = asyncio.Event()
         self._can_run.clear()
 
     def is_suspended(self):
@@ -150,13 +156,14 @@ class Suspendable:
         :return: True if suspended, False otherwise
         :rtype: bool
         """
-        return not self._can_run.is_set()
+        return self._can_run is not None and not self._can_run.is_set()
 
     def resume(self):
         """
         Resume the coroutine
         """
-        self._can_run.set()
+        if self._can_run is not None:
+            self._can_run.set()
 
     @property
     def coro(self):
@@ -202,12 +209,14 @@ class ScheduledTask:
         # sleeping_wait() scope.
         if self._is_observable and not self._is_sleeping.done():
             self._is_sleeping.set_result(True)
-            tracing._task_wait(self, waiting=True)
+            if self._trace_id is not None:
+                tracing._task_wait(self, waiting=True)
 
     def notify_running(self):
         if self._is_observable and self._is_sleeping.done():
             self._is_sleeping = asyncio.Future()
-            tracing._task_wait(self, waiting=False)
+            if self._trace_id is not None:
+                tracing._task_wait(self, waiting=False)
 
     def _trace_info(self) -> dict:
         """What the task waits for before running, for the trace."""
@@ -250,6 +259,15 @@ class TimestampScheduledTask(ScheduledTask):
 
     async def _wait(self, timestamp: float):
         sleep_future: asyncio.Future = self.clock.sleep(timestamp - self.clock.time)
+        if (
+            isinstance(sleep_future, asyncio.Future)
+            and sleep_future.done()
+            and self._trace_id is None
+        ):
+            # Already due (ExternalClock): awaiting it would not yield, so
+            # flagging the task sleeping and running again in the same turn
+            # is unobservable, except as trace records.
+            return
         self.notify_sleeping()
         await sleep_future
         self.notify_running()
@@ -618,18 +636,37 @@ class Scheduler:
         l_task = None
         if self.suspendable:
             coro = Suspendable(_run_as_current_task(task))
-            l_task = asyncio.ensure_future(coro)
+            # what asyncio.ensure_future does for an awaitable, minus its type checks
+            l_task = asyncio.get_event_loop().create_task(_await(coro))
         else:
             coro = _run_as_current_task(task)
             l_task = asyncio.create_task(coro)
-        tracing._task_scheduled(task, self.owner, src, process=False)
-        if task._trace_id is not None:
-            l_task.add_done_callback(lambda fut: tracing._task_done(task, fut))
-        l_task.add_done_callback(task.on_stop)
-        l_task.add_done_callback(_raise_exceptions)
-        l_task.add_done_callback(self._remove_task)
+        if tracing._categories is not None:
+            tracing._task_scheduled(task, self.owner, src, process=False)
+        l_task.add_done_callback(functools.partial(self._on_task_done, task))
         self._scheduled_tasks.append((task, l_task, coro, src))
         return l_task
+
+    def _on_task_done(self, task: ScheduledTask, fut: asyncio.Future):
+        """Run the task's done callbacks in one event-loop callback instead of
+        one each. A failing callback is reported to the loop's exception
+        handler and does not stop the rest, as with separate callbacks."""
+        callbacks = (task.on_stop, _raise_exceptions, self._remove_task)
+        if task._trace_id is not None:
+            callbacks = (functools.partial(tracing._task_done, task),) + callbacks
+        for callback in callbacks:
+            try:
+                callback(fut)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                fut.get_loop().call_exception_handler(
+                    {
+                        "message": f"Exception in callback {callback!r}",
+                        "exception": exc,
+                        "future": fut,
+                    }
+                )
 
     def schedule_timestamp_task(
         self, coroutine, timestamp: float, on_stop=None, src=None

@@ -152,7 +152,7 @@ async def test_send_ping_pong(num_agents, num_containers):
 
     async with activate(containers) as cl:
         for a in agents:
-            if a._check_inbox_task.done():
+            if a._check_inbox_task is not None and a._check_inbox_task.done():
                 if a._check_inbox_task.exception() is not None:
                     raise a._check_inbox_task.exception()
                 else:
@@ -191,7 +191,7 @@ async def test_send_ping_pong_deactivated_pong(num_agents, num_containers):
 
     async with activate(containers) as cl:
         for a in agents:
-            if a._check_inbox_task.done():
+            if a._check_inbox_task is not None and a._check_inbox_task.done():
                 if a._check_inbox_task.exception() is not None:
                     raise a._check_inbox_task.exception()
                 else:
