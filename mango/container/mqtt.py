@@ -89,6 +89,7 @@ class MQTTContainer(Container):
         self.broker_addr = broker_addr
         # dict mapping additionally subscribed topics to a set of aids
         self.additional_subscriptions: dict[str, set[str]] = {}
+        self._subscription_qos: dict[str, int] = {}
         # Future for pending sub requests
         self.pending_sub_request: dict[int, asyncio.Future] = {}
 
@@ -250,12 +251,19 @@ class MQTTContainer(Container):
         Sets the callbacks for the mqtt paho client
         """
 
+        def resubscribe(client):
+            if self.inbox_topic is not None:
+                client.subscribe(self.inbox_topic, qos=2)
+            for topic, qos in self._subscription_qos.items():
+                if topic != self.inbox_topic:
+                    client.subscribe(topic, qos=qos)
+
         def on_con(client, userdata, flags, reason_code, properties):
             if reason_code != 0:
                 logger.info("Connection attempt to broker failed")
             else:
                 logger.info("Successfully reconnected to broker.")
-                client.subscribe(self.inbox_topic, qos=2)
+                self._loop.call_soon_threadsafe(resubscribe, client)
 
         self.mqtt_client.on_connect = on_con
 
@@ -441,15 +449,14 @@ class MQTTContainer(Container):
             self.additional_subscriptions[topic].add(aid)
             return True
 
-        self.additional_subscriptions[topic] = {aid}
-        future = asyncio.Future()
         result, mid = self.mqtt_client.subscribe(topic, qos=qos)
 
         if result != paho.MQTT_ERR_SUCCESS:
-            future.set_result(False)
             return False
 
-        self.pending_sub_request[mid] = future
+        self.additional_subscriptions[topic] = {aid}
+        self._subscription_qos[topic] = qos
+        self.pending_sub_request[mid] = asyncio.Future()
 
         await self.pending_sub_request[mid]
         del self.pending_sub_request[mid]
@@ -471,6 +478,7 @@ class MQTTContainer(Container):
 
         for subscription in empty_subscriptions:
             self.additional_subscriptions.pop(subscription)
+            self._subscription_qos.pop(subscription)
             self.mqtt_client.unsubscribe(topic=subscription)
 
     def _create_mirror_container(self):
